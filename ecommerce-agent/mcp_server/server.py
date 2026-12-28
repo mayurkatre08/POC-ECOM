@@ -1,6 +1,6 @@
 """
 mcp_server/server.py
-FastMCP server exposing 5 tools for the e-commerce support agent.
+ FastMCP server exposing 7 tools for the e-commerce support agent.
 Uses native mcp.server.fastmcp (mcp 1.x) — compatible with langchain-mcp-adapters.
 
 Tools:
@@ -18,6 +18,7 @@ import os
 import sys
 import sqlite3
 import uuid
+from contextlib import redirect_stdout
 from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
@@ -46,7 +47,9 @@ _vectorstore = None
 def _get_vectorstore():
     global _vectorstore
     if _vectorstore is None:
-        _vectorstore = load_vectorstore()
+        # MCP stdio reserves stdout for JSON-RPC; redirect ingestion diagnostics.
+        with redirect_stdout(sys.stderr):
+            _vectorstore = load_vectorstore()
     return _vectorstore
 
 _tickets: dict = {}
@@ -98,7 +101,7 @@ def policy_search(query: str) -> dict:
 def get_order(order_id: str, customer_id: Optional[str] = None) -> dict:
     """
     Retrieve full order details from the database.
-    Optionally verify the order belongs to the given customer.
+    Verify the order belongs to the authenticated customer before returning it.
 
     Args:
         order_id:    Order ID, e.g. ORD9001.
@@ -106,22 +109,82 @@ def get_order(order_id: str, customer_id: Optional[str] = None) -> dict:
     """
     conn = _get_conn()
     cur  = conn.cursor()
-    cur.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,))
+    if not customer_id:
+        conn.close()
+        return {"found": False, "error": "Authenticated customer ID is required."}
+    cur.execute("SELECT * FROM orders WHERE order_id = ? AND customer_id = ?", (order_id, customer_id))
     row  = cur.fetchone()
     conn.close()
 
     if row is None:
-        return {"found": False, "error": f"Order {order_id} not found."}
+        return {"found": False, "error": f"Order {order_id} not found for this customer."}
 
     order = dict(row)
-    if customer_id and order["customer_id"] != customer_id:
-        return {"found": False, "error": f"Order {order_id} does not belong to customer {customer_id}."}
-
     return {"found": True, "order": order}
 
 
 # ---------------------------------------------------------------------------
-# Tool 3: cancel_order
+# Tool 3: list_orders
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_orders(customer_id: Optional[str] = None) -> dict:
+    """List every order owned by the authenticated customer."""
+    if not customer_id:
+        return {"found": False, "orders": [], "error": "Authenticated customer ID is required."}
+
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC",
+        (customer_id,),
+    ).fetchall()
+    conn.close()
+    return {"found": True, "orders": [dict(row) for row in rows]}
+
+
+# Tool 4: request_return
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def request_return(order_id: str, customer_id: str) -> dict:
+    """Create a return request for an owned order."""
+    if not customer_id:
+        return {"success": False, "error": "Authenticated customer ID is required."}
+
+    conn = _get_conn()
+    row = conn.execute(
+        "SELECT * FROM orders WHERE order_id = ? AND customer_id = ?",
+        (order_id, customer_id),
+    ).fetchone()
+    if row is None:
+        conn.close()
+        return {"success": False, "error": f"Order {order_id} was not found for this customer."}
+    if row["status"] == "return_requested":
+        conn.close()
+        return {"success": False, "error": f"A return request already exists for order {order_id}."}
+    if row["status"] == "cancelled":
+        conn.close()
+        return {"success": False, "error": "Cancelled orders cannot be returned."}
+
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        "UPDATE orders SET status = 'return_requested', updated_at = ? WHERE order_id = ? AND customer_id = ?",
+        (now, order_id, customer_id),
+    )
+    conn.commit()
+    conn.close()
+    return {
+        "success": True,
+        "order_id": order_id,
+        "new_status": "return_requested",
+        "message": (
+            f"Your return request for order {order_id} has been created. "
+            "Your refund will be processed within 5-7 business days after we receive the item."
+        ),
+    }
+
+
+# Tool 5: cancel_order
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -175,7 +238,7 @@ def cancel_order(order_id: str, customer_id: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Tool 4: change_size
+# Tool 6: change_size
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
@@ -243,7 +306,7 @@ def change_size(order_id: str, customer_id: str, new_size: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Tool 5: escalate_to_human
+# Tool 7: escalate_to_human
 # ---------------------------------------------------------------------------
 
 @mcp.tool()

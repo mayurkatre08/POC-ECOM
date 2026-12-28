@@ -8,17 +8,19 @@ import json
 import re
 from langchain_core.messages import SystemMessage, HumanMessage
 from agents.state import AgentState
+from agents.guardrails import is_billing_dispute
 from agents.llm import get_llm
 
 SYSTEM_PROMPT = """You are a customer support supervisor for an e-commerce fashion store.
 Analyze the user's latest message and extract:
-1. intent — one of: policy | order_lookup | cancel | change_size | escalate
+1. intent — one of: policy | order_lookup | return | cancel | change_size | escalate
 2. customer_id — if mentioned (format: C001, C002, etc.), else null
 3. order_id — if mentioned (format: ORD####), else null
 
 Intent definitions:
 - policy       : questions about return/shipping/sizing/payment/exchange policies
 - order_lookup : asking about order status, tracking, delivery
+- return       : wants to return or get a refund for an order
 - cancel       : wants to cancel an order
 - change_size  : wants to change the size of an ordered item
 - escalate     : frustrated, complex issue, explicitly asks for human agent
@@ -38,6 +40,20 @@ def supervisor_node(state: AgentState) -> AgentState:
     if last_human is None:
         return {**state, "intent": "escalate"}
 
+    explicit_order = re.search(r"\bORD\d+\b", last_human.content, re.IGNORECASE)
+    order_id = explicit_order.group(0).upper() if explicit_order else state.get("order_id")
+    recent_customer_messages = "\n".join(
+        message.content for message in state["messages"][-6:] if message.type == "human"
+    )
+    if is_billing_dispute(recent_customer_messages):
+        return {
+            "intent": "escalate",
+            "customer_id": state.get("customer_id"),
+            "order_id": order_id,
+            "escalated": state.get("escalated", False),
+            "resolved": state.get("resolved", False),
+        }
+
     messages = [
         SystemMessage(content=SYSTEM_PROMPT),
         HumanMessage(content=last_human.content),
@@ -52,17 +68,15 @@ def supervisor_node(state: AgentState) -> AgentState:
     try:
         parsed = json.loads(raw)
         intent      = parsed.get("intent", "escalate")
-        customer_id = parsed.get("customer_id") or state.get("customer_id")
-        order_id    = parsed.get("order_id")    or state.get("order_id")
+        order_id    = parsed.get("order_id") or order_id
     except (json.JSONDecodeError, AttributeError):
         intent      = "escalate"
-        customer_id = state.get("customer_id")
         order_id    = state.get("order_id")
 
     # Supervisor only updates routing fields — does NOT append to messages
     return {
         "intent":      intent,
-        "customer_id": customer_id,
+        "customer_id": state.get("customer_id"),
         "order_id":    order_id,
         "escalated":   state.get("escalated", False),
         "resolved":    state.get("resolved",  False),
@@ -75,6 +89,7 @@ def route_intent(state: AgentState) -> str:
     return {
         "policy":       "rag_agent",
         "order_lookup": "order_agent",
+        "return":       "action_agent",
         "cancel":       "action_agent",
         "change_size":  "action_agent",
         "escalate":     "escalation_agent",

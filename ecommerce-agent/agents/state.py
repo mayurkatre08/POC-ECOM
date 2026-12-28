@@ -15,7 +15,7 @@ class AgentState(TypedDict):
     # Extracted context — set by supervisor, read by sub-agents
     customer_id: Optional[str]
     order_id:    Optional[str]
-    intent:      Optional[str]   # "policy" | "order_lookup" | "cancel" | "change_size" | "escalate"
+    intent:      Optional[str]   # "policy" | "order_lookup" | "return" | "cancel" | "change_size" | "escalate"
     # Terminal flags
     escalated:   bool
     resolved:    bool

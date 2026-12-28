@@ -19,7 +19,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -32,6 +32,7 @@ from graph.workflow import build_graph
 from observability.instrumented_workflow import instrument_tools, run_with_observability
 from observability.metrics import metrics
 from observability.tracer import trace_summary
+from api.auth import create_access_token, customer_exists, get_authenticated_customer
 
 # ---------------------------------------------------------------------------
 # App state — graph is built once at startup and reused
@@ -39,6 +40,7 @@ from observability.tracer import trace_summary
 
 _graph      = None
 _mcp_ctx    = None   # holds the async context manager open
+_sessions   = {}
 
 
 @asynccontextmanager
@@ -81,9 +83,17 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     message:     str
-    customer_id: Optional[str] = None
     order_id:    Optional[str] = None
     session_id:  Optional[str] = None
+
+class LoginRequest(BaseModel):
+    customer_id: str
+    email: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    customer_id: str
 
 class ChatResponse(BaseModel):
     reply:       str
@@ -107,20 +117,41 @@ async def health():
     return {"status": "ok", "graph_ready": _graph is not None}
 
 
+@app.post("/auth/token", response_model=TokenResponse)
+async def login(req: LoginRequest):
+    """Issue a customer JWT after validating the demo customer's credentials."""
+    if not customer_exists(req.customer_id, req.email):
+        raise HTTPException(status_code=401, detail="Invalid customer credentials")
+    return TokenResponse(access_token=create_access_token(req.customer_id), customer_id=req.customer_id)
+
+
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, customer_id: str = Depends(get_authenticated_customer)):
     if _graph is None:
         raise HTTPException(status_code=503, detail="Agent not ready yet.")
 
     session_id = req.session_id or str(uuid.uuid4())[:8]
+    session = _sessions.get(session_id)
+    if session and session["customer_id"] != customer_id:
+        raise HTTPException(status_code=403, detail="Session belongs to another customer")
+
+    previous_messages = session["messages"] if session else []
+    selected_order_id = req.order_id or (session.get("order_id") if session else None)
 
     result = await run_with_observability(
         _graph,
         user_message=req.message,
-        customer_id=req.customer_id,
-        order_id=req.order_id,
+        customer_id=customer_id,
+        order_id=selected_order_id,
         session_id=session_id,
+        conversation_history=previous_messages,
     )
+
+    _sessions[session_id] = {
+        "customer_id": customer_id,
+        "messages": result["messages"],
+        "order_id": result.get("order_id"),
+    }
 
     # Last message is the agent reply
     reply = result["messages"][-1].content
@@ -136,24 +167,21 @@ async def chat(req: ChatRequest):
 
 
 @app.get("/order/{order_id}", response_model=OrderResponse)
-async def get_order_endpoint(order_id: str, customer_id: Optional[str] = None):
+async def get_order_endpoint(order_id: str, customer_id: str = Depends(get_authenticated_customer)):
     """Direct order lookup — bypasses the agent graph."""
     import sqlite3
     db_path = os.path.join(os.path.dirname(__file__), "..", "db", "ecommerce.db")
     conn    = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     cur     = conn.cursor()
-    cur.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,))
+    cur.execute("SELECT * FROM orders WHERE order_id = ? AND customer_id = ?", (order_id, customer_id))
     row     = cur.fetchone()
     conn.close()
 
     if row is None:
-        return OrderResponse(found=False, error=f"Order {order_id} not found.")
+        return OrderResponse(found=False, error=f"Order {order_id} not found for this customer.")
 
     order = dict(row)
-    if customer_id and order["customer_id"] != customer_id:
-        return OrderResponse(found=False, error=f"Order {order_id} does not belong to customer {customer_id}.")
-
     return OrderResponse(found=True, order=order)
 
 

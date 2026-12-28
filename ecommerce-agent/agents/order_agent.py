@@ -1,6 +1,6 @@
 """
 agents/order_agent.py
-Retrieves and presents order details using the get_order MCP tool.
+Retrieves and presents customer-owned orders using MCP tools.
 """
 
 import json
@@ -25,8 +25,22 @@ async def order_agent_node(state: AgentState, tools: dict) -> AgentState:
     customer_id = state.get("customer_id")
 
     if not order_id:
-        reply = "I'd be happy to look up your order! Could you please provide your order ID? (e.g. ORD1234)"
-        return {**state, "messages": state["messages"] + [AIMessage(content=reply)], "resolved": False}
+        raw = await tools["list_orders"].ainvoke({"customer_id": customer_id})
+        result = _parse(raw)
+        orders = result.get("orders", [])
+        if not orders:
+            reply = result.get("error", "I could not find any orders for your account.")
+        else:
+            lines = ["Here are all of your orders. Tell me which order ID you would like to manage:"]
+            for order in orders:
+                tracking = f" | Tracking: {order['tracking_number']}" if order.get("tracking_number") else ""
+                lines.append(
+                    f"- {order['order_id']}: {order['product_name']} | "
+                    f"Size {order['size']} | Qty {order['quantity']} | "
+                    f"${order['total_price']:.2f} | {order['status'].upper()}{tracking}"
+                )
+            reply = "\n".join(lines)
+        return {**state, "messages": state["messages"] + [AIMessage(content=reply)], "resolved": True}
 
     raw    = await tools["get_order"].ainvoke({"order_id": order_id, "customer_id": customer_id})
     result = _parse(raw)

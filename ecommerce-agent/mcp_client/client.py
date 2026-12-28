@@ -1,6 +1,6 @@
 """
 mcp_client/client.py
-Connects to the FastMCP server via stdio transport and exposes all 5 tools
+Connects to the FastMCP server via stdio transport and exposes all 7 tools
 as LangChain-compatible BaseTool instances for use by agents.
 
 Usage (async context):
@@ -51,6 +51,8 @@ def get_tool_names() -> list[str]:
     return [
         "policy_search",
         "get_order",
+        "list_orders",
+        "request_return",
         "cancel_order",
         "change_size",
         "escalate_to_human",

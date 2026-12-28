@@ -7,6 +7,7 @@ automatically recorded in MetricsCollector without touching agent code.
 """
 
 import json
+import logging
 import uuid
 import time
 from typing import Optional
@@ -14,6 +15,9 @@ from typing import Optional
 from langchain_core.tools import BaseTool
 from observability.metrics import metrics
 from observability.tracer import get_run_config, is_tracing_enabled
+
+logger = logging.getLogger("uvicorn.error")
+logger.setLevel(logging.INFO)
 
 
 # ---------------------------------------------------------------------------
@@ -49,10 +53,17 @@ class _InstrumentedTool(BaseTool):
             return result
         except Exception:
             success = False
+            logger.exception("MCP tool call failed: %s", self.name)
             raise
         finally:
             elapsed_ms = (time.perf_counter() - start) * 1000
             metrics._record(self.name, elapsed_ms, success)
+            logger.info(
+                "MCP tool %s completed in %.2f ms (success=%s)",
+                self.name,
+                elapsed_ms,
+                success,
+            )
 
             # Extract RAG scores for groundedness tracking
             if self.name == "policy_search" and result is not None:
@@ -86,6 +97,7 @@ async def run_with_observability(
     customer_id: Optional[str] = None,
     order_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    conversation_history: Optional[list] = None,
 ) -> dict:
     """
     Run the LangGraph workflow with full observability:
@@ -98,7 +110,12 @@ async def run_with_observability(
     from graph.workflow import get_initial_state
 
     session_id = session_id or str(uuid.uuid4())[:8]
-    state      = get_initial_state(user_message, customer_id=customer_id, order_id=order_id)
+    state      = get_initial_state(
+        user_message,
+        customer_id=customer_id,
+        order_id=order_id,
+        conversation_history=conversation_history,
+    )
 
     # Build run config for LangSmith (works even when tracing is disabled)
     config = get_run_config(
@@ -108,7 +125,21 @@ async def run_with_observability(
     )
 
     run_start = time.perf_counter()
-    result    = await graph.ainvoke(state, config=config)
+    result = None
+    async for event in graph.astream(
+        state,
+        config=config,
+        stream_mode=["updates", "values"],
+        version="v2",
+    ):
+        if event["type"] == "updates":
+            for node_name in event["data"]:
+                logger.info("LangGraph node completed: %s", node_name)
+        elif event["type"] == "values":
+            result = event["data"]
+
+    if result is None:
+        raise RuntimeError("LangGraph workflow completed without emitting a final state")
     run_ms    = (time.perf_counter() - run_start) * 1000
 
     # Record run-level metrics

@@ -66,10 +66,11 @@ def get_initial_state(
     user_message: str,
     customer_id: str = None,
     order_id: str = None,
+    conversation_history: list = None,
 ) -> AgentState:
     from langchain_core.messages import HumanMessage
     return AgentState(
-        messages=[HumanMessage(content=user_message)],
+        messages=(conversation_history or []) + [HumanMessage(content=user_message)],
         customer_id=customer_id,
         order_id=order_id,
         intent=None,

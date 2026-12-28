@@ -6,6 +6,7 @@ Run: python tests/test_phase5.py
 import os
 import sys
 import asyncio
+import sqlite3
 import subprocess
 from dotenv import load_dotenv
 load_dotenv()
@@ -14,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mcp_client.client import get_mcp_tools
 from graph.workflow import build_graph, get_initial_state
+from agents.action_agent import action_agent_node
 
 failures = []
 
@@ -64,6 +66,48 @@ async def run_tests():
         check("reply has status",    any(s in reply.upper() for s in ["SHIPPED", "STATUS", "ORDER"]))
         check("resolved=True",       result["resolved"] is True)
         print(f"  Reply: {reply[:120]}")
+
+        # -- Test 3: Billing discrepancy requires human review ------------
+        print("\n[Test 3: Billing Discrepancy Guardrail]")
+        result, reply = await run_graph(
+            graph,
+            "My bill was 159.98, but checkout showed 155. I want the remaining money back for ORD0004.",
+            customer_id="C001",
+            order_id="ORD0004",
+        )
+        check("billing issue escalated", result["intent"] == "escalate" and result["escalated"] is True)
+        check("no automatic refund", "no return or refund has been issued" in reply.lower())
+        check("asks for proof", "invoice" in reply.lower() and "proof" in reply.lower())
+        check("ticket created", "TKT-" in reply)
+        print(f"  Reply: {reply[:160]}")
+
+        print("\n[Test 3b: Billing guard blocks misclassified return]")
+        conn = sqlite3.connect("db/ecommerce.db")
+        before = conn.execute(
+            "SELECT status FROM orders WHERE order_id = ? AND customer_id = ?",
+            ("ORD9001", "C001"),
+        ).fetchone()
+        conn.close()
+        billing_state = get_initial_state(
+            "My bill was 159.98, but checkout showed 155. I want the remaining money back for ORD9001.",
+            customer_id="C001",
+            order_id="ORD9001",
+        )
+        billing_state["intent"] = "return"
+        guarded_result = await action_agent_node(
+            billing_state,
+            {tool.name: tool for tool in tools},
+        )
+        conn = sqlite3.connect("db/ecommerce.db")
+        after = conn.execute(
+            "SELECT status FROM orders WHERE order_id = ? AND customer_id = ?",
+            ("ORD9001", "C001"),
+        ).fetchone()
+        conn.close()
+        guarded_reply = guarded_result["messages"][-1].content
+        check("misclassified return escalated", guarded_result["escalated"] is True)
+        check("order status unchanged", before == after, f"before={before}, after={after}")
+        check("human review response returned", "manual review" in guarded_reply.lower())
 
         # -- Test 3: Cancel order -----------------------------------------
         print("\n[Test 3: Cancel Order]")

@@ -122,7 +122,7 @@ async def run_integration():
     async with get_mcp_tools() as raw_tools:
         # Instrument tools
         tools = instrument_tools(raw_tools)
-        check("tools instrumented",         len(tools) == 5)
+      check("all 7 tools instrumented",   len(tools) == 7)
         check("tools still BaseTool",       all(hasattr(t, "ainvoke") for t in tools))
 
         graph = build_graph(tools)

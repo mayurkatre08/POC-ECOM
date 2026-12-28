@@ -27,6 +27,8 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 
 if "messages"    not in st.session_state: st.session_state.messages    = []
+if "access_token" not in st.session_state: st.session_state.access_token = None
+if "customer_id"  not in st.session_state: st.session_state.customer_id  = None
 if "session_id"  not in st.session_state: st.session_state.session_id  = None
 if "escalated"   not in st.session_state: st.session_state.escalated   = False
 if "last_intent" not in st.session_state: st.session_state.last_intent = None
@@ -39,8 +41,36 @@ with st.sidebar:
     st.title("🛍️ Support Agent")
     st.markdown("---")
 
-    st.subheader("Your Details")
-    customer_id = st.text_input("Customer ID", placeholder="e.g. C001")
+    st.subheader("Customer Login")
+    if not st.session_state.access_token:
+        login_customer_id = st.text_input("Customer ID", placeholder="e.g. C001")
+        login_email = st.text_input("Email", placeholder="e.g. alice@example.com")
+        if st.button("Log in", type="primary"):
+            try:
+                response = requests.post(
+                    f"{API_URL}/auth/token",
+                    json={"customer_id": login_customer_id, "email": login_email},
+                    timeout=5,
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    st.session_state.access_token = data["access_token"]
+                    st.session_state.customer_id = data["customer_id"]
+                    st.rerun()
+                else:
+                    st.error("Invalid customer credentials.")
+            except requests.exceptions.ConnectionError:
+                st.error("Cannot connect to the API.")
+    else:
+        st.success(f"Logged in as {st.session_state.customer_id}")
+        if st.button("Log out"):
+            st.session_state.access_token = None
+            st.session_state.customer_id = None
+            st.session_state.messages = []
+            st.session_state.session_id = None
+            st.rerun()
+
+    customer_id = st.session_state.customer_id
     order_id    = st.text_input("Order ID",    placeholder="e.g. ORD9001")
 
     st.markdown("---")
@@ -121,7 +151,10 @@ for msg in st.session_state.messages:
 prefill = st.session_state.pop("_prefill", None)
 
 # Chat input
-user_input = st.chat_input("How can I help you today?", disabled=st.session_state.escalated)
+user_input = st.chat_input(
+    "How can I help you today?",
+    disabled=not st.session_state.access_token or st.session_state.escalated,
+)
 
 if prefill and not user_input:
     user_input = prefill
@@ -138,11 +171,15 @@ if user_input:
             try:
                 payload = {
                     "message":     user_input,
-                    "customer_id": customer_id or None,
                     "order_id":    order_id    or None,
                     "session_id":  st.session_state.session_id,
                 }
-                resp = requests.post(f"{API_URL}/chat", json=payload, timeout=30)
+                resp = requests.post(
+                    f"{API_URL}/chat",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {st.session_state.access_token}"},
+                    timeout=30,
+                )
 
                 if resp.status_code == 200:
                     data = resp.json()
